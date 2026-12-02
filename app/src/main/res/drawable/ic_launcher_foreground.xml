@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Régua horizontal (dentro da zona segura de 66dp) -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M32,44 L76,44 L76,64 L32,64 Z" />
+    <path
+        android:fillColor="#0F172A"
+        android:pathData="M38,44 L40,44 L40,54 L38,54 Z" />
+    <path
+        android:fillColor="#0F172A"
+        android:pathData="M46,44 L48,44 L48,58 L46,58 Z" />
+    <path
+        android:fillColor="#0F172A"
+        android:pathData="M53,44 L55,44 L55,54 L53,54 Z" />
+    <path
+        android:fillColor="#0F172A"
+        android:pathData="M60,44 L62,44 L62,58 L60,58 Z" />
+    <path
+        android:fillColor="#0F172A"
+        android:pathData="M68,44 L70,44 L70,54 L68,54 Z" />
+    <!-- Pontos de medição nas extremidades -->
+    <path
+        android:fillColor="#10B981"
+        android:pathData="M32,54 m-5,0 a5,5 0 1,0 10,0 a5,5 0 1,0 -10,0" />
+    <path
+        android:fillColor="#10B981"
+        android:pathData="M76,54 m-5,0 a5,5 0 1,0 10,0 a5,5 0 1,0 -10,0" />
+</vector>

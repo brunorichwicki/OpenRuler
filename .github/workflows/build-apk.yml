@@ -1,52 +1,77 @@
 name: Build OpenRuler APK
-
 on:
   push:
     branches: [ main, master ]
   workflow_dispatch:
-
 permissions:
   contents: write
-
+concurrency:
+  group: build-apk-${{ github.ref }}
+  cancel-in-progress: true
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
-
       - name: Set up JDK 17
         uses: actions/setup-java@v4
         with:
           java-version: '17'
           distribution: 'temurin'
-
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.11.1'
-
       - name: Accept Android SDK Licenses
         run: yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --licenses || true
-
+      - name: Restore stable debug keystore
+        run: tr -d '\r' < keystore/openruler-debug.keystore.b64 | base64 -d > app/openruler-debug.keystore
+      - name: Unit tests (MeasurementEngine)
+        id: unit_tests
+        continue-on-error: true
+        run: gradle testDebugUnitTest --no-daemon
+      - name: Upload unit test report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: unit-test-report
+          path: app/build/reports/tests/testDebugUnitTest
+          if-no-files-found: ignore
+          retention-days: 14
       - name: Build Debug APK
-        run: gradle assembleDebug --no-daemon
-
+        run: gradle assembleDebug --no-daemon -PappVersionCode=${{ github.run_number }} -PappVersionName=1.1.${{ github.run_number }}
       - name: Prepare APK Filename
         run: cp app/build/outputs/apk/debug/app-debug.apk OpenRuler-S25Ultra.apk
-
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
           name: OpenRuler-S25Ultra-APK
           path: OpenRuler-S25Ultra.apk
           retention-days: 30
-
+      - name: Move latest-apk tag to this commit
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -f latest-apk
+          git push -f origin latest-apk
       - name: Publish APK to Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: latest-apk
           name: OpenRuler APK (Galaxy S25 Ultra)
+          body: "Build #${{ github.run_number }} (versão 1.1.${{ github.run_number }}) - commit ${{ github.sha }}. Testes unitários: ${{ steps.unit_tests.outcome }}."
           files: OpenRuler-S25Ultra.apk
           draft: false
           prerelease: false
+      # Opcional: commita o APK em dist/ no próprio repositório (aumenta o histórico do Git a cada build).
+      # Para desativar, apague este passo.
+      - name: Commit APK to repository (dist/)
+        run: |
+          mkdir -p dist
+          cp OpenRuler-S25Ultra.apk dist/OpenRuler-S25Ultra.apk
+          git add dist/OpenRuler-S25Ultra.apk
+          git commit -m "ci: atualiza APK (build #${{ github.run_number }}) [skip ci]" || exit 0
+          git pull --rebase origin ${{ github.ref_name }}
+          git push origin HEAD:${{ github.ref_name }}

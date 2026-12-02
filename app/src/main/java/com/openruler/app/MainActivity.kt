@@ -1,8 +1,11 @@
 package com.openruler.app
 
 import android.Manifest
+import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Bundle
+import android.provider.Settings
 import android.view.WindowManager
 import android.widget.Toast
 import androidx.activity.ComponentActivity
@@ -21,6 +24,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -50,7 +54,7 @@ class MainActivity : ComponentActivity() {
                 var hasCameraPermission by remember {
                     mutableStateOf(
                         ContextCompat.checkSelfPermission(
-                            this,
+                            this@MainActivity,
                             Manifest.permission.CAMERA
                         ) == PackageManager.PERMISSION_GRANTED
                     )
@@ -70,7 +74,7 @@ class MainActivity : ComponentActivity() {
 
                 if (hasCameraPermission) {
                     val renderer = remember {
-                        ArRenderer(this).also { arRenderer = it }
+                        ArRenderer(this@MainActivity).also { arRenderer = it }
                     }
                     LaunchedEffect(renderer) {
                         ensureArCoreAndResume()
@@ -107,11 +111,23 @@ class MainActivity : ComponentActivity() {
                             }) {
                                 Text("Permitir Câmera")
                             }
+                            Spacer(modifier = Modifier.height(8.dp))
+                            TextButton(onClick = { openAppSettings() }) {
+                                Text("Abrir configurações do app")
+                            }
                         }
                     }
                 }
             }
         }
+    }
+
+    private fun openAppSettings() {
+        val intent = Intent(
+            Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+            Uri.fromParts("package", packageName, null)
+        )
+        startActivity(intent)
     }
 
     private fun ensureArCoreAndResume() {
@@ -132,11 +148,9 @@ class MainActivity : ComponentActivity() {
                 null -> Unit
             }
         } catch (e: Exception) {
-            Toast.makeText(
-                this,
-                "Erro ao iniciar ARCore: ${e.message}",
-                Toast.LENGTH_LONG
-            ).show()
+            val message = "Erro ao iniciar ARCore: ${e.message ?: e.javaClass.simpleName}"
+            arRenderer?.reportError(message)
+            Toast.makeText(this, message, Toast.LENGTH_LONG).show()
         }
     }
 
@@ -148,5 +162,11 @@ class MainActivity : ComponentActivity() {
     override fun onPause() {
         super.onPause()
         arRenderer?.onPause()
+    }
+
+    override fun onDestroy() {
+        arRenderer?.release()
+        arRenderer = null
+        super.onDestroy()
     }
 }

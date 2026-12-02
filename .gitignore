@@ -9,3 +9,5 @@
 .externalNativeBuild
 .cxx
 *.apk
+!dist/*.apk
+/app/openruler-debug.keystore

@@ -17,6 +17,7 @@ import android.os.Environment
 import android.os.Handler
 import android.os.Looper
 import android.provider.MediaStore
+import android.util.Log
 import android.view.HapticFeedbackConstants
 import android.view.PixelCopy
 import android.view.Surface
@@ -26,11 +27,15 @@ import com.google.ar.core.CameraConfig
 import com.google.ar.core.CameraConfigFilter
 import com.google.ar.core.Config
 import com.google.ar.core.Coordinates2d
+import com.google.ar.core.DepthPoint
 import com.google.ar.core.Frame
+import com.google.ar.core.HitResult
 import com.google.ar.core.Plane
 import com.google.ar.core.Point
 import com.google.ar.core.Pose
 import com.google.ar.core.Session
+import com.google.ar.core.Trackable
+import com.google.ar.core.TrackingFailureReason
 import com.google.ar.core.TrackingState
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -38,25 +43,47 @@ import kotlinx.coroutines.flow.asStateFlow
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.FloatBuffer
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import java.util.concurrent.ConcurrentLinkedQueue
 import javax.microedition.khronos.egl.EGLConfig
 import javax.microedition.khronos.opengles.GL10
 import kotlin.math.PI
 import kotlin.math.cos
+import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.sin
 import kotlin.math.sqrt
 
 class ArRenderer(private val context: Context) : GLSurfaceView.Renderer {
 
-    private val _uiState = MutableStateFlow(ArUiSnapshot())
+    private val settings = AppSettings(context)
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val density: Float = context.resources.displayMetrics.density
+    private val ptBr: Locale = Locale.forLanguageTag("pt-BR")
+
+    // Estado de medição (acessado apenas na thread GL, via commandQueue)
+    private var currentMode: MeasureMode = settings.mode
+    private var currentUnit: MeasureUnit = settings.unit
+    private var calibration: Float = settings.calibrationFactor
+
+    private val _uiState = MutableStateFlow(
+        ArUiSnapshot(
+            mode = currentMode,
+            unit = currentUnit,
+            calibrationFactor = calibration
+        )
+    )
     val uiState: StateFlow<ArUiSnapshot> = _uiState.asStateFlow()
 
     var glSurfaceView: GLSurfaceView? = null
 
     private var session: Session? = null
+
     @Volatile
     private var sessionResumed = false
+
     private var viewportWidth = 1
     private var viewportHeight = 1
     private var cameraTextureId = -1
@@ -67,7 +94,6 @@ class ArRenderer(private val context: Context) : GLSurfaceView.Renderer {
     private var bgPosAttrib = 0
     private var bgTexAttrib = 0
     private var bgTexUniform = 0
-
     private var shapeProgram = 0
     private var shapePosAttrib = 0
     private var shapeMvpUniform = 0
@@ -78,25 +104,43 @@ class ArRenderer(private val context: Context) : GLSurfaceView.Renderer {
     )
     private val quadTexCoordsBuffer: FloatBuffer = createFloatBuffer(FloatArray(8))
 
-    // Estado de medição
+    // Buffer reutilizável para formas (evita alocar um buffer direto por desenho/quadro)
+    private var scratchBuffer: FloatBuffer = allocateDirectFloatBuffer(SCRATCH_INITIAL_FLOATS)
+
     private val anchors = mutableListOf<Anchor>()
-    private var currentMode = MeasureMode.LINEAR
-    private var currentUnit = MeasureUnit.CM
-    private var isTorchOn = false
     private var isPolygonClosed = false
 
-    // Mira suavizada (EMA)
+    @Volatile
+    private var isTorchOn = false
+
+    // Mira: posição filtrada (antes do snap) e posição exibida (depois do snap)
+    private var filteredReticlePos: FloatArray? = null
     private var smoothedReticlePos: FloatArray? = null
     private var currentReticlePose: Pose? = null
+    private var reticleTrackable: Trackable? = null
+    private var reticleDistance = 0f
+    private var reticleStable = false
     private var hasSurfaceHit = false
     private var isSnapped = false
+    private var snappedAnchorIndex = -1
+    private var lastFrameTimestampNs = 0L
+    private val reticleHistory = mutableListOf<TimedPoint>()
+
     @Volatile
     private var hideReticleForCapture = false
 
     // Ajuste fino arrastando ponto
     @Volatile
     private var draggingAnchorIndex: Int? = null
-    private val projectedAnchors2D = mutableListOf<Pair<Float, Float>>()
+
+    // Pontos ancorados projetados em pixels: [x0, y0, x1, y1, ...] (NaN = fora da tela)
+    @Volatile
+    private var projectedAnchorsXY: FloatArray = FloatArray(0)
+
+    @Volatile
+    private var errorMessage: String? = null
+
+    private var lastErrorLogMs = 0L
 
     // Fila thread-safe UI -> GL
     private val commandQueue = ConcurrentLinkedQueue<() -> Unit>()
@@ -104,18 +148,31 @@ class ArRenderer(private val context: Context) : GLSurfaceView.Renderer {
     @Volatile
     private var latestFrame: Frame? = null
 
+    // ---------------------------------------------------------------------------------------
+    // Ciclo de vida (AGENTS.md #3)
+    // onPause: glSurfaceView.onPause() ANTES de session.pause()
+    // onResume: session.resume() ANTES de glSurfaceView.onResume()
+    // ---------------------------------------------------------------------------------------
+
     fun onResume() {
         if (sessionResumed) return
         try {
             if (session == null) {
                 val newSession = Session(context)
-                configureSessionForS25Ultra(newSession)
+                try {
+                    configureSessionForS25Ultra(newSession)
+                } catch (e: Exception) {
+                    newSession.close()
+                    throw e
+                }
                 session = newSession
             }
             session?.resume()
             sessionResumed = true
             glSurfaceView?.onResume()
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            Log.e(TAG, "Falha ao retomar a sessão ARCore", e)
+            reportError("Falha ao iniciar o ARCore: ${e.message ?: e.javaClass.simpleName}")
         }
     }
 
@@ -125,8 +182,30 @@ class ArRenderer(private val context: Context) : GLSurfaceView.Renderer {
         glSurfaceView?.onPause()
         try {
             session?.pause()
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            Log.w(TAG, "Falha ao pausar a sessão ARCore", e)
         }
+        if (isTorchOn) {
+            applyTorch(false)
+            isTorchOn = false
+            _uiState.value = _uiState.value.copy(isTorchOn = false)
+        }
+    }
+
+    /** Libera a sessão ARCore. Chamar somente após [onPause] (por exemplo em Activity.onDestroy). */
+    fun release() {
+        sessionResumed = false
+        try {
+            session?.close()
+        } catch (e: Exception) {
+            Log.w(TAG, "Falha ao fechar a sessão ARCore", e)
+        }
+        session = null
+    }
+
+    fun reportError(message: String) {
+        errorMessage = message
+        _uiState.value = _uiState.value.copy(statusMessage = message)
     }
 
     private fun configureSessionForS25Ultra(s: Session) {
@@ -145,7 +224,8 @@ class ArRenderer(private val context: Context) : GLSurfaceView.Renderer {
         val config = s.config.apply {
             focusMode = Config.FocusMode.AUTO
             planeFindingMode = Config.PlaneFindingMode.HORIZONTAL_AND_VERTICAL
-            lightEstimationMode = Config.LightEstimationMode.ENVIRONMENTAL_HDR
+            // A estimativa de luz não é usada para medir; desativá-la libera CPU para o rastreamento.
+            lightEstimationMode = Config.LightEstimationMode.DISABLED
             updateMode = Config.UpdateMode.LATEST_CAMERA_IMAGE
             if (s.isDepthModeSupported(Config.DepthMode.AUTOMATIC)) {
                 depthMode = Config.DepthMode.AUTOMATIC
@@ -154,11 +234,16 @@ class ArRenderer(private val context: Context) : GLSurfaceView.Renderer {
         s.configure(config)
     }
 
+    // ---------------------------------------------------------------------------------------
+    // Comandos da UI
+    // ---------------------------------------------------------------------------------------
+
     fun setMode(mode: MeasureMode) {
         commandQueue.add {
             if (currentMode != mode) {
                 clearAnchorsInternal()
                 currentMode = mode
+                settings.mode = mode
             }
         }
     }
@@ -166,79 +251,70 @@ class ArRenderer(private val context: Context) : GLSurfaceView.Renderer {
     fun setUnit(unit: MeasureUnit) {
         commandQueue.add {
             currentUnit = unit
+            settings.unit = unit
         }
     }
 
     fun toggleTorch(onFeedback: (String) -> Unit) {
         val nextState = !isTorchOn
-        try {
-            val cameraManager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
-            val camId = session?.cameraConfig?.cameraId ?: cameraManager.cameraIdList.firstOrNull { id ->
-                val chars = cameraManager.getCameraCharacteristics(id)
-                chars.get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_BACK &&
-                    chars.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
-            }
-            if (camId != null) {
-                cameraManager.setTorchMode(camId, nextState)
-                isTorchOn = nextState
-                _uiState.value = _uiState.value.copy(isTorchOn = isTorchOn)
-            } else {
-                onFeedback("Flash traseiro indisponível")
-            }
-        } catch (_: Exception) {
+        if (applyTorch(nextState)) {
+            isTorchOn = nextState
+            _uiState.value = _uiState.value.copy(isTorchOn = isTorchOn)
+        } else {
             onFeedback("O Android bloqueia o flash enquanto o ARCore está ativo neste dispositivo")
+        }
+    }
+
+    /** Controle de lanterna via CameraManager (AGENTS.md #5): sempre protegido por try/catch. */
+    private fun applyTorch(enabled: Boolean): Boolean {
+        return try {
+            val cameraManager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
+            val camId = session?.cameraConfig?.cameraId
+                ?: cameraManager.cameraIdList.firstOrNull { id ->
+                    val chars = cameraManager.getCameraCharacteristics(id)
+                    chars.get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_BACK &&
+                        chars.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
+                }
+            if (camId != null) {
+                cameraManager.setTorchMode(camId, enabled)
+                true
+            } else {
+                false
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "setTorchMode falhou", e)
+            false
         }
     }
 
     fun addPointAtReticle() {
         commandQueue.add {
-            val s = session ?: return@add
             val pose = currentReticlePose ?: return@add
-            if (!hasSurfaceHit) return@add
+            if (!hasSurfaceHit || currentMode == MeasureMode.LEVEL) return@add
+            // Posição média do reticle ANTES do tremor do toque (quando a mira estava parada)
+            val pos = stabilizedReticlePosition() ?: return@add
 
             when (currentMode) {
-                MeasureMode.LINEAR -> {
-                    if (anchors.size >= 2) {
-                        clearAnchorsInternal()
-                    }
-                    anchors.add(s.createAnchor(pose))
-                    triggerHaptic(HapticFeedbackConstants.KEYBOARD_TAP)
+                MeasureMode.LINEAR, MeasureMode.HEIGHT -> {
+                    if (anchors.size >= 2) clearAnchorsInternal()
+                    if (placeAnchor(pos, pose)) triggerHaptic(HapticFeedbackConstants.KEYBOARD_TAP)
                 }
-
                 MeasureMode.CHAIN -> {
-                    anchors.add(s.createAnchor(pose))
-                    triggerHaptic(HapticFeedbackConstants.KEYBOARD_TAP)
+                    if (placeAnchor(pos, pose)) triggerHaptic(HapticFeedbackConstants.KEYBOARD_TAP)
                 }
-
                 MeasureMode.AREA -> {
-                    if (isPolygonClosed) {
-                        clearAnchorsInternal()
-                    }
-                    if (anchors.size >= 3 && isSnapped) {
+                    if (isPolygonClosed) clearAnchorsInternal()
+                    if (anchors.size >= 3 && snappedAnchorIndex == 0) {
                         isPolygonClosed = true
                         triggerHaptic(HapticFeedbackConstants.LONG_PRESS)
-                    } else {
-                        anchors.add(s.createAnchor(pose))
+                    } else if (placeAnchor(pos, pose)) {
                         triggerHaptic(HapticFeedbackConstants.KEYBOARD_TAP)
                     }
                 }
-
-                MeasureMode.HEIGHT -> {
-                    if (anchors.size >= 2) {
-                        clearAnchorsInternal()
-                    }
-                    anchors.add(s.createAnchor(pose))
-                    triggerHaptic(HapticFeedbackConstants.KEYBOARD_TAP)
-                }
-
                 MeasureMode.ANGLE -> {
-                    if (anchors.size >= 3) {
-                        clearAnchorsInternal()
-                    }
-                    anchors.add(s.createAnchor(pose))
-                    triggerHaptic(HapticFeedbackConstants.KEYBOARD_TAP)
+                    if (anchors.size >= 3) clearAnchorsInternal()
+                    if (placeAnchor(pos, pose)) triggerHaptic(HapticFeedbackConstants.KEYBOARD_TAP)
                 }
-
                 MeasureMode.LEVEL -> Unit
             }
         }
@@ -282,19 +358,71 @@ class ArRenderer(private val context: Context) : GLSurfaceView.Renderer {
         anchors.clear()
         isPolygonClosed = false
         draggingAnchorIndex = null
+        snappedAnchorIndex = -1
     }
 
-    fun onTouchDown(x: Float, y: Float): Boolean {
-        val hitIdx = synchronized(projectedAnchors2D) {
-            projectedAnchors2D.indexOfFirst { (px, py) ->
-                val dx = px - x
-                val dy = py - y
-                sqrt(dx * dx + dy * dy) < 68f
+    /**
+     * Calibra a escala: compara o comprimento Linear medido (2 pontos) com um comprimento real
+     * conhecido. O fator é persistido e aplicado a todas as distâncias e áreas.
+     */
+    fun calibrateWithKnownLength(realMeters: Float, onResult: (String) -> Unit) {
+        commandQueue.add {
+            val raw = rawLinearMeters()
+            val message = if (raw == null) {
+                "Faça uma medição no modo Linear com 2 pontos antes de calibrar"
+            } else {
+                val factor = MeasurementEngine.calibrationFactorFor(raw, realMeters)
+                if (factor == null) {
+                    "Calibração recusada: o fator precisa ficar entre 0,80 e 1,25"
+                } else {
+                    calibration = factor
+                    settings.calibrationFactor = factor
+                    "Calibração aplicada: fator " + String.format(ptBr, "%.4f", factor)
+                }
             }
+            mainHandler.post { onResult(message) }
         }
-        if (hitIdx >= 0) {
+    }
+
+    fun resetCalibration(onResult: (String) -> Unit) {
+        commandQueue.add {
+            calibration = 1f
+            settings.calibrationFactor = 1f
+            mainHandler.post { onResult("Calibração removida (fator 1,0000)") }
+        }
+    }
+
+    private fun rawLinearMeters(): Float? {
+        if (currentMode != MeasureMode.LINEAR || anchors.size != 2) return null
+        return MeasurementEngine.distance3D(poseToArray(anchors[0].pose), poseToArray(anchors[1].pose))
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Toque: arrastar pontos existentes
+    // ---------------------------------------------------------------------------------------
+
+    fun onTouchDown(x: Float, y: Float): Boolean {
+        val arr = projectedAnchorsXY
+        val radius = TOUCH_RADIUS_DP * density
+        var bestIdx = -1
+        var bestDist = Float.MAX_VALUE
+        var i = 0
+        while (i * 2 + 1 < arr.size) {
+            val px = arr[i * 2]
+            val py = arr[i * 2 + 1]
+            if (!px.isNaN() && !py.isNaN()) {
+                val d = hypot(px - x, py - y)
+                if (d < radius && d < bestDist) {
+                    bestDist = d
+                    bestIdx = i
+                }
+            }
+            i++
+        }
+        if (bestIdx >= 0) {
+            val idx = bestIdx
             commandQueue.add {
-                draggingAnchorIndex = hitIdx
+                draggingAnchorIndex = idx
                 triggerHaptic(HapticFeedbackConstants.LONG_PRESS)
             }
             return true
@@ -303,14 +431,16 @@ class ArRenderer(private val context: Context) : GLSurfaceView.Renderer {
     }
 
     fun onTouchMove(x: Float, y: Float) {
-        val idx = draggingAnchorIndex ?: return
+        if (draggingAnchorIndex == null) return
         commandQueue.add {
-            val s = session ?: return@add
+            val idx = draggingAnchorIndex ?: return@add
             val frame = latestFrame ?: return@add
             if (idx !in anchors.indices) return@add
-            val hitPose = performBestHitTest(frame, x, y) ?: return@add
+            // Hit test acima do dedo, para que o dedo não cubra o ponto arrastado
+            val sample = performBestHitTest(frame, x, y - DRAG_Y_OFFSET_DP * density) ?: return@add
+            val newAnchor = createAnchorFromSample(sample) ?: return@add
             anchors[idx].detach()
-            anchors[idx] = s.createAnchor(hitPose)
+            anchors[idx] = newAnchor
         }
     }
 
@@ -323,6 +453,10 @@ class ArRenderer(private val context: Context) : GLSurfaceView.Renderer {
         }
     }
 
+    // ---------------------------------------------------------------------------------------
+    // Foto limpa (sem mira) com etiquetas
+    // ---------------------------------------------------------------------------------------
+
     fun captureCleanPhoto(onResult: (Boolean, String) -> Unit) {
         val view = glSurfaceView ?: run {
             onResult(false, "Visualização indisponível")
@@ -330,8 +464,7 @@ class ArRenderer(private val context: Context) : GLSurfaceView.Renderer {
         }
         val labelsSnapshot = _uiState.value.labels
         hideReticleForCapture = true
-
-        Handler(Looper.getMainLooper()).postDelayed({
+        mainHandler.postDelayed({
             val bitmap = Bitmap.createBitmap(
                 max(1, view.width),
                 max(1, view.height),
@@ -343,26 +476,30 @@ class ArRenderer(private val context: Context) : GLSurfaceView.Renderer {
                 { copyResult ->
                     hideReticleForCapture = false
                     if (copyResult == PixelCopy.SUCCESS) {
-                        drawLabelsOnBitmap(bitmap, labelsSnapshot)
-                        val saved = saveBitmapToGallery(bitmap)
-                        if (saved) {
-                            onResult(true, "Foto salva em Pictures/OpenRuler")
-                        } else {
-                            onResult(false, "Falha ao salvar na galeria")
-                        }
+                        // Compressão JPEG fora da thread principal
+                        Thread {
+                            drawLabelsOnBitmap(bitmap, labelsSnapshot)
+                            val saved = saveBitmapToGallery(bitmap)
+                            bitmap.recycle()
+                            mainHandler.post {
+                                if (saved) {
+                                    onResult(true, "Foto salva em Pictures/OpenRuler")
+                                } else {
+                                    onResult(false, "Falha ao salvar na galeria")
+                                }
+                            }
+                        }.start()
                     } else {
                         onResult(false, "Erro ao capturar quadro AR")
                     }
                 },
-                Handler(Looper.getMainLooper())
+                mainHandler
             )
-        }, 60L)
+        }, 120L)
     }
 
     private fun drawLabelsOnBitmap(bitmap: Bitmap, labels: List<ScreenLabel>) {
         val canvas = Canvas(bitmap)
-        val density = context.resources.displayMetrics.density
-
         val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.FILL
         }
@@ -372,7 +509,6 @@ class ArRenderer(private val context: Context) : GLSurfaceView.Renderer {
             typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
             textAlign = Paint.Align.CENTER
         }
-
         for (label in labels) {
             val textWidth = textPaint.measureText(label.text)
             val padH = 12f * density
@@ -395,7 +531,8 @@ class ArRenderer(private val context: Context) : GLSurfaceView.Renderer {
 
     private fun saveBitmapToGallery(bitmap: Bitmap): Boolean {
         return try {
-            val filename = "OpenRuler_${System.currentTimeMillis()}.jpg"
+            val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+            val filename = "OpenRuler_$stamp.jpg"
             val values = ContentValues().apply {
                 put(MediaStore.Images.Media.DISPLAY_NAME, filename)
                 put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
@@ -408,12 +545,12 @@ class ArRenderer(private val context: Context) : GLSurfaceView.Renderer {
                 MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
                 values
             ) ?: return false
-
             context.contentResolver.openOutputStream(uri)?.use { out ->
                 bitmap.compress(Bitmap.CompressFormat.JPEG, 95, out)
             }
             true
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            Log.w(TAG, "Falha ao salvar foto", e)
             false
         }
     }
@@ -423,6 +560,10 @@ class ArRenderer(private val context: Context) : GLSurfaceView.Renderer {
             glSurfaceView?.performHapticFeedback(constant)
         }
     }
+
+    // ---------------------------------------------------------------------------------------
+    // GLSurfaceView.Renderer
+    // ---------------------------------------------------------------------------------------
 
     override fun onSurfaceCreated(gl: GL10?, config: EGLConfig?) {
         GLES20.glClearColor(0.05f, 0.06f, 0.08f, 1.0f)
@@ -472,7 +613,6 @@ class ArRenderer(private val context: Context) : GLSurfaceView.Renderer {
 
     override fun onDrawFrame(gl: GL10?) {
         GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT or GLES20.GL_DEPTH_BUFFER_BIT)
-
         val s = session ?: return
         if (!sessionResumed) return
 
@@ -483,6 +623,7 @@ class ArRenderer(private val context: Context) : GLSurfaceView.Renderer {
 
             val frame = s.update()
             latestFrame = frame
+            lastFrameTimestampNs = frame.timestamp
 
             while (true) {
                 val cmd = commandQueue.poll() ?: break
@@ -503,17 +644,29 @@ class ArRenderer(private val context: Context) : GLSurfaceView.Renderer {
 
             val camera = frame.camera
             if (camera.trackingState != TrackingState.TRACKING) {
+                hasSurfaceHit = false
+                isSnapped = false
+                snappedAnchorIndex = -1
+                reticleHistory.clear()
+                projectedAnchorsXY = FloatArray(0)
                 _uiState.value = _uiState.value.copy(
                     isTracking = false,
                     hasSurfaceHit = false,
+                    isSnapped = false,
                     mode = currentMode,
                     unit = currentUnit,
                     isTorchOn = isTorchOn,
-                    primaryReadout = "Mova o S25 Ultra lentamente para mapear o ambiente",
-                    labels = emptyList()
+                    primaryReadout = "Mapeando o ambiente…",
+                    statusMessage = errorMessage ?: trackingMessage(camera.trackingFailureReason),
+                    labels = emptyList(),
+                    accuracyHint = AccuracyHint.GOOD,
+                    reticleDistanceMeters = 0f,
+                    calibrationFactor = calibration,
+                    rawLinearMeters = null
                 )
                 return
             }
+            errorMessage = null
 
             val viewMatrix = FloatArray(16)
             val projMatrix = FloatArray(16)
@@ -527,7 +680,7 @@ class ArRenderer(private val context: Context) : GLSurfaceView.Renderer {
             val zAxis = camPose.zAxis
             val camForward = floatArrayOf(-zAxis[0], -zAxis[1], -zAxis[2])
 
-            updateReticle(frame, camPos, camForward)
+            updateReticle(frame, camPos, camForward, vpMatrix)
 
             GLES20.glEnable(GLES20.GL_BLEND)
             GLES20.glBlendFunc(GLES20.GL_SRC_ALPHA, GLES20.GL_ONE_MINUS_SRC_ALPHA)
@@ -536,105 +689,278 @@ class ArRenderer(private val context: Context) : GLSurfaceView.Renderer {
             renderMeasurementsAndUpdateUi(vpMatrix, camPos)
 
             GLES20.glDisable(GLES20.GL_BLEND)
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            val now = System.currentTimeMillis()
+            if (now - lastErrorLogMs > 2000L) {
+                lastErrorLogMs = now
+                Log.w(TAG, "Erro em onDrawFrame", e)
+            }
         }
     }
 
-    private fun updateReticle(frame: Frame, camPos: FloatArray, camForward: FloatArray) {
+    private fun trackingMessage(reason: TrackingFailureReason): String = when (reason) {
+        TrackingFailureReason.NONE -> "Mova o celular lentamente para mapear o ambiente"
+        TrackingFailureReason.BAD_STATE -> "Rastreamento em estado inválido: reinicie o app"
+        TrackingFailureReason.INSUFFICIENT_LIGHT -> "Pouca luz: acenda a iluminação do ambiente"
+        TrackingFailureReason.EXCESSIVE_MOTION -> "Movimento excessivo: mova o celular mais devagar"
+        TrackingFailureReason.INSUFFICIENT_FEATURES -> "Pouca textura visível: aponte para uma superfície com detalhes"
+        TrackingFailureReason.CAMERA_UNAVAILABLE -> "Câmera indisponível: feche outros apps que usam a câmera"
+        else -> "Mova o celular lentamente para mapear o ambiente"
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Mira, hit-test e snap
+    // ---------------------------------------------------------------------------------------
+
+    private class HitSample(
+        val pose: Pose,
+        val trackable: Trackable,
+        val distance: Float,
+        val isPlane: Boolean
+    )
+
+    private fun poseToArray(p: Pose): FloatArray = floatArrayOf(p.tx(), p.ty(), p.tz())
+
+    private fun updateReticle(
+        frame: Frame,
+        camPos: FloatArray,
+        camForward: FloatArray,
+        vpMatrix: FloatArray
+    ) {
+        if (currentMode == MeasureMode.LEVEL) {
+            hasSurfaceHit = false
+            isSnapped = false
+            snappedAnchorIndex = -1
+            reticleHistory.clear()
+            return
+        }
+
+        val nowNs = frame.timestamp
+
         // No modo Altura com 1 ponto já fixado, a mira sobe verticalmente pelo eixo Y
         if (currentMode == MeasureMode.HEIGHT && anchors.size == 1) {
-            val basePose = anchors[0].pose
-            val basePos = floatArrayOf(basePose.tx(), basePose.ty(), basePose.tz())
+            val basePos = poseToArray(anchors[0].pose)
             val topPos = MeasurementEngine.computeVerticalTopPoint(basePos, camPos, camForward)
+            filteredReticlePos = topPos
             smoothedReticlePos = topPos
             currentReticlePose = Pose.makeTranslation(topPos[0], topPos[1], topPos[2])
+            reticleTrackable = null
+            reticleDistance = 0f
             hasSurfaceHit = true
             isSnapped = false
+            snappedAnchorIndex = -1
+            pushReticleHistory(nowNs, topPos)
             return
         }
 
         val cx = viewportWidth * 0.5f
         val cy = viewportHeight * 0.5f
-        val rawHit = performBestHitTest(frame, cx, cy)
-        if (rawHit == null) {
+        val center = performBestHitTest(frame, cx, cy)
+        if (center == null) {
             hasSurfaceHit = false
             isSnapped = false
+            snappedAnchorIndex = -1
+            reticleHistory.clear()
             return
         }
 
-        val rawPos = floatArrayOf(rawHit.tx(), rawHit.ty(), rawHit.tz())
-        val prev = smoothedReticlePos
+        // Em pontos de profundidade (ruidosos), média com amostras vizinhas da mesma superfície
+        val rawPos = if (center.isPlane) {
+            poseToArray(center.pose)
+        } else {
+            refineDepthPosition(frame, center, cx, cy)
+        }
+
+        // Filtro adaptativo: suaviza bastante parado (tremor) e acompanha rápido em movimento
+        val prev = filteredReticlePos
         val filteredPos = if (prev == null || MeasurementEngine.distance3D(prev, rawPos) > 0.25f) {
             rawPos
         } else {
-            val alpha = 0.35f
+            val step = MeasurementEngine.distance3D(prev, rawPos)
+            val alpha = (SMOOTH_ALPHA_MIN + step * SMOOTH_ALPHA_GAIN).coerceIn(SMOOTH_ALPHA_MIN, SMOOTH_ALPHA_MAX)
             floatArrayOf(
                 prev[0] + alpha * (rawPos[0] - prev[0]),
                 prev[1] + alpha * (rawPos[1] - prev[1]),
                 prev[2] + alpha * (rawPos[2] - prev[2])
             )
         }
+        filteredReticlePos = filteredPos
+        pushReticleHistory(nowNs, filteredPos)
 
-        // Snap magnético (< 2,0 cm) para pontos existentes
+        // Snap magnético em espaço de tela: ponto existente próximo do centro da mira
         var snappedPos = filteredPos
-        var snappedFlag = false
-        for (anchor in anchors) {
-            val aPos = floatArrayOf(anchor.pose.tx(), anchor.pose.ty(), anchor.pose.tz())
-            if (MeasurementEngine.distance3D(filteredPos, aPos) < 0.02f) {
-                snappedPos = aPos
-                snappedFlag = true
-                break
+        var snapIdx = -1
+        if (anchors.isNotEmpty()) {
+            val snapPx = SNAP_RADIUS_DP * density
+            var bestPx = Float.MAX_VALUE
+            for (i in anchors.indices) {
+                val aPos = poseToArray(anchors[i].pose)
+                if (MeasurementEngine.distance3D(filteredPos, aPos) > SNAP_MAX_3D_M) continue
+                val proj = MeasurementEngine.projectToScreen(aPos, vpMatrix, viewportWidth, viewportHeight)
+                    ?: continue
+                val dpx = hypot(proj.first - cx, proj.second - cy)
+                if (dpx < snapPx && dpx < bestPx) {
+                    bestPx = dpx
+                    snapIdx = i
+                    snappedPos = aPos
+                }
             }
         }
-
-        if (snappedFlag && !isSnapped) {
+        val snappedFlag = snapIdx >= 0
+        if (snappedFlag && snapIdx != snappedAnchorIndex) {
             triggerHaptic(HapticFeedbackConstants.CLOCK_TICK)
         }
+        snappedAnchorIndex = snapIdx
+        isSnapped = snappedFlag
 
         smoothedReticlePos = snappedPos
-        isSnapped = snappedFlag
         hasSurfaceHit = true
-        currentReticlePose = Pose(snappedPos, rawHit.rotationQuaternion)
+        currentReticlePose = Pose(snappedPos, center.pose.rotationQuaternion)
+        reticleTrackable = center.trackable
+        reticleDistance = MeasurementEngine.distance3D(camPos, snappedPos)
     }
 
-    private fun performBestHitTest(frame: Frame, x: Float, y: Float): Pose? {
-        val hits = frame.hitTest(x, y)
-        // 1. Prioriza planos consolidados dentro do polígono
-        for (hit in hits) {
-            val trackable = hit.trackable
-            if (trackable is Plane &&
-                trackable.trackingState == TrackingState.TRACKING &&
-                trackable.isPoseInPolygon(hit.hitPose)
-            ) {
-                return hit.hitPose
-            }
+    private fun pushReticleHistory(nowNs: Long, pos: FloatArray) {
+        reticleHistory.add(TimedPoint(nowNs, pos.copyOf()))
+        while (reticleHistory.isNotEmpty() && nowNs - reticleHistory[0].timeNs > HISTORY_WINDOW_NS) {
+            reticleHistory.removeAt(0)
         }
-        // 2. Fallback para nuvem de pontos com normal estimada
-        for (hit in hits) {
-            val trackable = hit.trackable
-            if (trackable is Point &&
-                trackable.trackingState == TrackingState.TRACKING &&
-                trackable.orientationMode == Point.OrientationMode.ESTIMATED_SURFACE_NORMAL
-            ) {
-                return hit.hitPose
-            }
-        }
-        return null
+        reticleStable = MeasurementEngine.steadyAverage(
+            reticleHistory,
+            nowNs - STABLE_WINDOW_NS,
+            nowNs,
+            STABLE_MAX_SPREAD_M,
+            5
+        ) != null
     }
+
+    /** Posição para fixar o ponto: média da mira parada antes do toque, ou a posição atual. */
+    private fun stabilizedReticlePosition(): FloatArray? {
+        val current = smoothedReticlePos ?: return null
+        if (isSnapped) return current
+        val now = lastFrameTimestampNs
+        return MeasurementEngine.steadyAverage(
+            reticleHistory,
+            now - TAP_WINDOW_START_NS,
+            now - TAP_WINDOW_END_NS,
+            TAP_MAX_SPREAD_M,
+            3
+        ) ?: current
+    }
+
+    private fun refineDepthPosition(frame: Frame, center: HitSample, cx: Float, cy: Float): FloatArray {
+        val c = poseToArray(center.pose)
+        var sx = c[0]
+        var sy = c[1]
+        var sz = c[2]
+        var n = 1
+        val step = NEIGHBOR_STEP_DP * density
+        for (o in NEIGHBOR_OFFSETS) {
+            val s = performBestHitTest(frame, cx + o[0] * step, cy + o[1] * step) ?: continue
+            val p = poseToArray(s.pose)
+            if (MeasurementEngine.distance3D(p, c) < NEIGHBOR_MAX_DELTA_M) {
+                sx += p[0]
+                sy += p[1]
+                sz += p[2]
+                n++
+            }
+        }
+        return floatArrayOf(sx / n, sy / n, sz / n)
+    }
+
+    private fun toSample(hit: HitResult): HitSample? {
+        val t = hit.trackable
+        if (t.trackingState != TrackingState.TRACKING) return null
+        return when (t) {
+            is Plane -> {
+                if (t.subsumedBy != null || !t.isPoseInPolygon(hit.hitPose)) {
+                    null
+                } else {
+                    HitSample(hit.hitPose, t, hit.distance, true)
+                }
+            }
+            is DepthPoint -> HitSample(hit.hitPose, t, hit.distance, false)
+            is Point -> {
+                if (t.orientationMode == Point.OrientationMode.ESTIMATED_SURFACE_NORMAL) {
+                    HitSample(hit.hitPose, t, hit.distance, false)
+                } else {
+                    null
+                }
+            }
+            else -> null
+        }
+    }
+
+    /**
+     * O resultado mais próximo da câmera vence (respeita oclusão por profundidade). Se esse
+     * resultado for um ponto de profundidade/nuvem de pontos e existir um plano consolidado
+     * praticamente na mesma distância, o plano é preferido por ser mais estável.
+     */
+    private fun performBestHitTest(frame: Frame, x: Float, y: Float): HitSample? {
+        val hits = frame.hitTest(x, y)
+        val valid = ArrayList<HitSample>(4)
+        for (hit in hits) {
+            val sample = toSample(hit) ?: continue
+            valid.add(sample)
+            if (valid.size >= 4) break
+        }
+        val first = valid.firstOrNull() ?: return null
+        if (!first.isPlane) {
+            val plane = valid.firstOrNull {
+                it.isPlane && it.distance - first.distance < PLANE_PREFERENCE_MARGIN_M
+            }
+            if (plane != null) return plane
+        }
+        return first
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Âncoras
+    // ---------------------------------------------------------------------------------------
+
+    private fun placeAnchor(pos: FloatArray, template: Pose): Boolean {
+        val trackable = if (isSnapped) null else reticleTrackable
+        val anchor = createAnchorAt(Pose(pos, template.rotationQuaternion), trackable) ?: return false
+        anchors.add(anchor)
+        return true
+    }
+
+    private fun createAnchorFromSample(sample: HitSample): Anchor? {
+        return createAnchorAt(sample.pose, sample.trackable)
+    }
+
+    /** Prefere âncoras presas ao trackable (acompanham o refinamento do plano); fallback: sessão. */
+    private fun createAnchorAt(pose: Pose, trackable: Trackable?): Anchor? {
+        if (trackable != null && trackable.trackingState == TrackingState.TRACKING) {
+            try {
+                return trackable.createAnchor(pose)
+            } catch (e: Exception) {
+                Log.w(TAG, "createAnchor no trackable falhou; usando âncora de sessão", e)
+            }
+        }
+        return try {
+            session?.createAnchor(pose)
+        } catch (e: Exception) {
+            Log.w(TAG, "createAnchor falhou", e)
+            null
+        }
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Renderização das medições e atualização da UI
+    // ---------------------------------------------------------------------------------------
 
     private fun renderMeasurementsAndUpdateUi(vpMatrix: FloatArray, camPos: FloatArray) {
-        val points3D = anchors.map {
-            val p = it.pose
-            floatArrayOf(p.tx(), p.ty(), p.tz())
-        }
+        val points3D = anchors.map { poseToArray(it.pose) }
 
-        synchronized(projectedAnchors2D) {
-            projectedAnchors2D.clear()
-            for (pt in points3D) {
-                val proj = MeasurementEngine.projectToScreen(pt, vpMatrix, viewportWidth, viewportHeight)
-                if (proj != null) projectedAnchors2D.add(proj)
-            }
+        // Projeção 2D (mesmo índice das âncoras; NaN = fora da tela) para o arraste por toque
+        val projected = FloatArray(points3D.size * 2)
+        for (i in points3D.indices) {
+            val pr = MeasurementEngine.projectToScreen(points3D[i], vpMatrix, viewportWidth, viewportHeight)
+            projected[i * 2] = pr?.first ?: Float.NaN
+            projected[i * 2 + 1] = pr?.second ?: Float.NaN
         }
+        projectedAnchorsXY = projected
 
         val labels = mutableListOf<ScreenLabel>()
         var primaryText = if (hasSurfaceHit) "Toque em + para fixar ponto" else "Aponte para uma superfície texturizada"
@@ -654,15 +980,13 @@ class ArRenderer(private val context: Context) : GLSurfaceView.Renderer {
                 val b = points3D[(i + 1) % points3D.size]
                 val dist = MeasurementEngine.distance3D(a, b)
                 totalPerimeter += dist
-
                 drawLine3D(vpMatrix, a, b, camPos, floatArrayOf(1f, 1f, 1f, 0.95f))
-
                 val mid = MeasurementEngine.midpoint3D(a, b)
                 MeasurementEngine.projectToScreen(mid, vpMatrix, viewportWidth, viewportHeight)
                     ?.let { (sx, sy) ->
                         labels.add(
                             ScreenLabel(
-                                text = MeasurementEngine.formatDistance(dist, currentUnit),
+                                text = fmtDist(dist),
                                 x = sx,
                                 y = sy,
                                 isLive = false,
@@ -693,31 +1017,29 @@ class ArRenderer(private val context: Context) : GLSurfaceView.Renderer {
                 floatArrayOf(0.98f, 0.80f, 0.08f, 0.92f)
             }
             drawLine3D(vpMatrix, lastPt, reticlePos, camPos, liveColor)
-
             val mid = MeasurementEngine.midpoint3D(lastPt, reticlePos)
             MeasurementEngine.projectToScreen(mid, vpMatrix, viewportWidth, viewportHeight)
                 ?.let { (sx, sy) ->
                     labels.add(
                         ScreenLabel(
-                            text = MeasurementEngine.formatDistance(liveDist, currentUnit),
+                            text = fmtDist(liveDist),
                             x = sx,
                             y = sy,
                             isLive = true
                         )
                     )
                 }
-
-            primaryText = MeasurementEngine.formatDistance(liveDist, currentUnit)
+            primaryText = fmtDist(liveDist)
             if (currentMode == MeasureMode.CHAIN) {
-                secondaryText = "Total: ${MeasurementEngine.formatDistance(totalPerimeter + liveDist, currentUnit)}"
+                secondaryText = "Total: ${fmtDist(totalPerimeter + liveDist)}"
             }
         } else if (points3D.size >= 2) {
             when (currentMode) {
                 MeasureMode.LINEAR, MeasureMode.HEIGHT -> {
-                    primaryText = MeasurementEngine.formatDistance(totalPerimeter, currentUnit)
+                    primaryText = fmtDist(totalPerimeter)
                 }
                 MeasureMode.CHAIN -> {
-                    primaryText = "Total: ${MeasurementEngine.formatDistance(totalPerimeter, currentUnit)}"
+                    primaryText = "Total: ${fmtDist(totalPerimeter)}"
                 }
                 else -> Unit
             }
@@ -731,10 +1053,9 @@ class ArRenderer(private val context: Context) : GLSurfaceView.Renderer {
                 points3D
             }
             val area = MeasurementEngine.polygonArea3D(previewList)
-            val areaText = MeasurementEngine.formatArea(area, currentUnit)
+            val areaText = MeasurementEngine.formatArea(area, currentUnit, calibration)
             primaryText = areaText
-            secondaryText = "Perímetro: ${MeasurementEngine.formatDistance(totalPerimeter, currentUnit)}"
-
+            secondaryText = "Perímetro: ${fmtDist(totalPerimeter)}"
             val center = MeasurementEngine.centroid3D(previewList)
             MeasurementEngine.projectToScreen(center, vpMatrix, viewportWidth, viewportHeight)
                 ?.let { (sx, sy) ->
@@ -748,6 +1069,8 @@ class ArRenderer(private val context: Context) : GLSurfaceView.Renderer {
                         )
                     )
                 }
+        } else if (currentMode == MeasureMode.AREA && points3D.isNotEmpty()) {
+            secondaryText = "Marque ao menos 3 pontos; toque no 1º ponto para fechar"
         }
 
         // Cálculos específicos de Ângulo 3D
@@ -763,7 +1086,7 @@ class ArRenderer(private val context: Context) : GLSurfaceView.Renderer {
                             ScreenLabel(
                                 text = degText,
                                 x = sx,
-                                y = sy - 42f,
+                                y = sy - 16f * density,
                                 isLive = points3D.size < 3,
                                 isAccent = true
                             )
@@ -772,16 +1095,17 @@ class ArRenderer(private val context: Context) : GLSurfaceView.Renderer {
             }
         }
 
-        // Desenha nós/pontos ancorados
+        // Desenha nós/pontos ancorados (raio cresce com a distância para continuar visível)
         for (i in points3D.indices) {
             val isDragging = draggingAnchorIndex == i
-            val haloColor = if (isDragging) {
-                floatArrayOf(0.98f, 0.80f, 0.08f, 0.55f)
-            } else {
-                floatArrayOf(1f, 1f, 1f, 0.35f)
+            val haloColor = when {
+                isDragging -> floatArrayOf(0.98f, 0.80f, 0.08f, 0.55f)
+                i == snappedAnchorIndex -> floatArrayOf(0.06f, 0.72f, 0.50f, 0.60f)
+                else -> floatArrayOf(1f, 1f, 1f, 0.35f)
             }
-            drawBillboardCircle(vpMatrix, points3D[i], camPos, 0.012f, haloColor)
-            drawBillboardCircle(vpMatrix, points3D[i], camPos, 0.006f, floatArrayOf(1f, 1f, 1f, 1f))
+            val sizeScale = max(1f, MeasurementEngine.distance3D(points3D[i], camPos))
+            drawBillboardCircle(vpMatrix, points3D[i], camPos, 0.012f * sizeScale, haloColor)
+            drawBillboardCircle(vpMatrix, points3D[i], camPos, 0.006f * sizeScale, floatArrayOf(1f, 1f, 1f, 1f))
         }
 
         // Desenha mira dinâmica adaptativa
@@ -789,9 +1113,24 @@ class ArRenderer(private val context: Context) : GLSurfaceView.Renderer {
         if (!hideReticleForCapture && hasSurfaceHit && rPose != null && currentMode != MeasureMode.LEVEL) {
             val ringColor = when {
                 isSnapped -> floatArrayOf(0.06f, 0.72f, 0.50f, 0.95f)
-                else -> floatArrayOf(1f, 1f, 1f, 0.90f)
+                reticleStable -> floatArrayOf(1f, 1f, 1f, 0.95f)
+                else -> floatArrayOf(1f, 1f, 1f, 0.55f)
             }
-            drawReticleRing(vpMatrix, rPose, ringColor)
+            val ringScale = max(1f, MeasurementEngine.distance3D(camPos, floatArrayOf(rPose.tx(), rPose.ty(), rPose.tz())) * 0.8f)
+            drawReticleRing(vpMatrix, rPose, ringColor, ringScale)
+        }
+
+        // Orientação ao usuário (distância fora da faixa de maior precisão)
+        val heightSecondStage = currentMode == MeasureMode.HEIGHT && anchors.size == 1
+        val accuracy = if (hasSurfaceHit && !heightSecondStage && currentMode != MeasureMode.LEVEL) {
+            MeasurementEngine.accuracyHintFor(reticleDistance)
+        } else {
+            AccuracyHint.GOOD
+        }
+        val hintText = when (accuracy) {
+            AccuracyHint.TOO_CLOSE -> "Muito perto: afaste o celular (mínimo 20 cm)"
+            AccuracyHint.FAR -> "Distante: aproxime-se para melhorar a precisão"
+            AccuracyHint.GOOD -> ""
         }
 
         _uiState.value = ArUiSnapshot(
@@ -806,14 +1145,25 @@ class ArRenderer(private val context: Context) : GLSurfaceView.Renderer {
             primaryReadout = primaryText,
             secondaryReadout = secondaryText,
             labels = labels,
-            draggingAnchorIndex = draggingAnchorIndex
+            draggingAnchorIndex = draggingAnchorIndex,
+            statusMessage = errorMessage ?: hintText,
+            accuracyHint = accuracy,
+            reticleDistanceMeters = if (hasSurfaceHit) reticleDistance else 0f,
+            calibrationFactor = calibration,
+            rawLinearMeters = rawLinearMeters()
         )
     }
+
+    private fun fmtDist(meters: Float): String =
+        MeasurementEngine.formatDistance(meters, currentUnit, calibration)
+
+    // ---------------------------------------------------------------------------------------
+    // Desenho OpenGL
+    // ---------------------------------------------------------------------------------------
 
     private fun drawCameraBackground() {
         GLES20.glDisable(GLES20.GL_DEPTH_TEST)
         GLES20.glDepthMask(false)
-
         GLES20.glUseProgram(bgProgram)
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
         GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, cameraTextureId)
@@ -844,11 +1194,9 @@ class ArRenderer(private val context: Context) : GLSurfaceView.Renderer {
         val sx = b[0] - a[0]
         val sy = b[1] - a[1]
         val sz = b[2] - a[2]
-
         val mx = (a[0] + b[0]) * 0.5f
         val my = (a[1] + b[1]) * 0.5f
         val mz = (a[2] + b[2]) * 0.5f
-
         val vx = camPos[0] - mx
         val vy = camPos[1] - my
         val vz = camPos[2] - mz
@@ -908,7 +1256,7 @@ class ArRenderer(private val context: Context) : GLSurfaceView.Renderer {
 
         // Vetor direita = up x normal
         var rx = nz
-        var ry = 0f
+        val ry = 0f
         var rz = -nx
         val rLen = sqrt(rx * rx + rz * rz)
         if (rLen < 1e-4f) {
@@ -929,7 +1277,6 @@ class ArRenderer(private val context: Context) : GLSurfaceView.Renderer {
         verts[0] = center[0]
         verts[1] = center[1]
         verts[2] = center[2]
-
         for (i in 0..segments) {
             val theta = (2.0 * PI * i / segments).toFloat()
             val c = cos(theta) * radius
@@ -942,17 +1289,16 @@ class ArRenderer(private val context: Context) : GLSurfaceView.Renderer {
         drawTriangles(vpMatrix, verts, GLES20.GL_TRIANGLE_FAN, color)
     }
 
-    private fun drawReticleRing(vpMatrix: FloatArray, pose: Pose, color: FloatArray) {
+    private fun drawReticleRing(vpMatrix: FloatArray, pose: Pose, color: FloatArray, scale: Float) {
         val modelMatrix = FloatArray(16)
         val mvpMatrix = FloatArray(16)
         pose.toMatrix(modelMatrix, 0)
         Matrix.multiplyMM(mvpMatrix, 0, vpMatrix, 0, modelMatrix, 0)
 
         val segments = 48
-        val innerR = 0.022f
-        val outerR = 0.027f
+        val innerR = 0.022f * scale
+        val outerR = 0.027f * scale
         val ringVerts = FloatArray((segments + 1) * 2 * 3)
-
         for (i in 0..segments) {
             val theta = (2.0 * PI * i / segments).toFloat()
             val c = cos(theta)
@@ -961,7 +1307,6 @@ class ArRenderer(private val context: Context) : GLSurfaceView.Renderer {
             ringVerts[baseIdx] = c * innerR
             ringVerts[baseIdx + 1] = 0.001f
             ringVerts[baseIdx + 2] = s * innerR
-
             ringVerts[baseIdx + 3] = c * outerR
             ringVerts[baseIdx + 4] = 0.001f
             ringVerts[baseIdx + 5] = s * outerR
@@ -970,7 +1315,7 @@ class ArRenderer(private val context: Context) : GLSurfaceView.Renderer {
 
         // Ponto central da mira
         val dotSegs = 20
-        val dotR = 0.004f
+        val dotR = 0.004f * scale
         val dotVerts = FloatArray((dotSegs + 2) * 3)
         dotVerts[0] = 0f
         dotVerts[1] = 0.001f
@@ -991,15 +1336,24 @@ class ArRenderer(private val context: Context) : GLSurfaceView.Renderer {
         drawMode: Int,
         color: FloatArray
     ) {
-        val buffer = createFloatBuffer(vertices)
+        val buffer = obtainScratchBuffer(vertices)
         GLES20.glUseProgram(shapeProgram)
         GLES20.glUniformMatrix4fv(shapeMvpUniform, 1, false, mvp, 0)
         GLES20.glUniform4fv(shapeColorUniform, 1, color, 0)
-
         GLES20.glVertexAttribPointer(shapePosAttrib, 3, GLES20.GL_FLOAT, false, 0, buffer)
         GLES20.glEnableVertexAttribArray(shapePosAttrib)
         GLES20.glDrawArrays(drawMode, 0, vertices.size / 3)
         GLES20.glDisableVertexAttribArray(shapePosAttrib)
+    }
+
+    private fun obtainScratchBuffer(data: FloatArray): FloatBuffer {
+        if (scratchBuffer.capacity() < data.size) {
+            scratchBuffer = allocateDirectFloatBuffer(data.size * 2)
+        }
+        scratchBuffer.clear()
+        scratchBuffer.put(data)
+        scratchBuffer.position(0)
+        return scratchBuffer
     }
 
     @Suppress("DEPRECATION")
@@ -1008,14 +1362,17 @@ class ArRenderer(private val context: Context) : GLSurfaceView.Renderer {
         return wm.defaultDisplay?.rotation ?: Surface.ROTATION_0
     }
 
-    private fun createFloatBuffer(data: FloatArray): FloatBuffer {
-        return ByteBuffer.allocateDirect(data.size * 4)
+    private fun allocateDirectFloatBuffer(floatCount: Int): FloatBuffer {
+        return ByteBuffer.allocateDirect(floatCount * 4)
             .order(ByteOrder.nativeOrder())
             .asFloatBuffer()
-            .apply {
-                put(data)
-                position(0)
-            }
+    }
+
+    private fun createFloatBuffer(data: FloatArray): FloatBuffer {
+        return allocateDirectFloatBuffer(data.size).apply {
+            put(data)
+            position(0)
+        }
     }
 
     private fun createProgram(vertexSrc: String, fragmentSrc: String): Int {
@@ -1036,6 +1393,42 @@ class ArRenderer(private val context: Context) : GLSurfaceView.Renderer {
     }
 
     companion object {
+        private const val TAG = "OpenRuler"
+
+        private const val SCRATCH_INITIAL_FLOATS = 1024
+
+        // Toque e arraste
+        private const val TOUCH_RADIUS_DP = 30f
+        private const val DRAG_Y_OFFSET_DP = 44f
+
+        // Snap magnético
+        private const val SNAP_RADIUS_DP = 22f
+        private const val SNAP_MAX_3D_M = 0.10f
+
+        // Filtro adaptativo da mira
+        private const val SMOOTH_ALPHA_MIN = 0.12f
+        private const val SMOOTH_ALPHA_MAX = 0.85f
+        private const val SMOOTH_ALPHA_GAIN = 40f
+
+        // Hit-test
+        private const val PLANE_PREFERENCE_MARGIN_M = 0.03f
+        private const val NEIGHBOR_STEP_DP = 4f
+        private const val NEIGHBOR_MAX_DELTA_M = 0.02f
+        private val NEIGHBOR_OFFSETS = arrayOf(
+            floatArrayOf(1f, 0f),
+            floatArrayOf(-1f, 0f),
+            floatArrayOf(0f, 1f),
+            floatArrayOf(0f, -1f)
+        )
+
+        // Estabilização da posição no toque (carimbos em ns)
+        private const val HISTORY_WINDOW_NS = 700_000_000L
+        private const val STABLE_WINDOW_NS = 300_000_000L
+        private const val STABLE_MAX_SPREAD_M = 0.004f
+        private const val TAP_WINDOW_START_NS = 450_000_000L
+        private const val TAP_WINDOW_END_NS = 130_000_000L
+        private const val TAP_MAX_SPREAD_M = 0.010f
+
         private const val BG_VERTEX_SHADER = """
             attribute vec4 a_Position;
             attribute vec2 a_TexCoord;
