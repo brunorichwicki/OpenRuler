@@ -1,3 +1,5 @@
+import java.util.Base64
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
@@ -16,7 +18,7 @@ val debugKeystoreFile = file("openruler-debug.keystore")
 val debugKeystoreB64 = rootProject.file("keystore/openruler-debug.keystore.b64")
 if (!debugKeystoreFile.exists() && debugKeystoreB64.exists()) {
     debugKeystoreFile.writeBytes(
-        java.util.Base64.getMimeDecoder().decode(debugKeystoreB64.readText())
+        Base64.getMimeDecoder().decode(debugKeystoreB64.readText())
     )
 }
 
